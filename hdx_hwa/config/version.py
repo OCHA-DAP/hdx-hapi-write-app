@@ -1,1 +1,1 @@
-HWA_VERSION = '0.2.7'
+HWA_VERSION = '0.2.8'
