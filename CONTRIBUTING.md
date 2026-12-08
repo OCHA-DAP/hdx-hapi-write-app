@@ -116,7 +116,7 @@ This will discover any new patches in GitHub and apply them to the HAPI database
 
 ## Database migrations (alembic)
 
-The migrations in `alembic/versions` create and update the tables defined in hapi-schema. `alembic/env.py` connects to:
+The migrations in `alembic/versions` create and update the `*_vat` tables and the `patch` table defined in hapi-schema. `alembic/env.py` connects to:
 
 - the URL passed with `-x sqlalchemy.url=postgresql+psycopg2://<user>:<password>@<host>:<port>/<database>`, or otherwise
 - a URL built from `HAPI_DB_USER`, `HAPI_DB_PASS`, `HAPI_DB_HOST`, `HAPI_DB_PORT` and `HAPI_DB_NAME` (defaults `hapi:hapi@db:5432/hapi`), which `docker-compose.yml` sets in the `hwa` container.
@@ -137,6 +137,17 @@ docker-compose exec -T hwa sh -c "pip install --upgrade --upgrade-strategy eager
 cd ..
 ```
 
+### Dependabot PRs
+
+Dependabot opens a PR every week for each outdated package in `requirements.txt` and `dev-requirements.txt` (`.github/dependabot.yml`), and replaces it when a newer release comes out. Merging them one at a time builds and pushes `:main` after each merge, so apply them together on one branch instead, for example the next hapi-schema upgrade:
+
+- Check that each PR's version is still the latest on PyPI (`https://pypi.org/project/<package>/`).
+- For a major version, read the release notes and check how HWA uses the package (`grep -rn <module> hdx_hwa`) before taking it. For example, python-dateutil 4.0 drops Python versions before 3.11 and makes `isoparse` stricter, but HWA only calls `dateutil.parser.parse` in `hdx_hwa/patch_repo/communication/api.py`.
+- `~=` allows newer patch releases (`~=1.20.0` already installs 1.20.1), so a PR that only changes the patch number just raises the minimum.
+- Once the branch is merged, Dependabot closes its PRs on its next run, because the packages are no longer outdated.
+
+If a Dependabot PR's tests fail with `401 Client Error: Unauthorized`, the Dependabot copy of `HWA_PATCH_TOKEN` is missing (see [Continuous integration](#continuous-integration)). The failure says nothing about the upgrade itself.
+
 ## Changing the Dockerfile
 
 CI (`run-tests.yml`) builds the image from the branch's `Dockerfile` and runs the tests in it, but doesn't push it. `build.yml` first pushes it when the change reaches `main`, as `:main` straight away. The local setup runs the published `:main` image, so to test a `Dockerfile` change locally, build the image from the repo root:
@@ -155,8 +166,15 @@ Instead of building locally, you can run the **Create image** workflow (`build.y
 
 1. Change the tag in the `hapi-schema` line of `requirements.txt`. If `requirements.txt` pins `SQLAlchemy`, keep that pin on the same minor version as the one locked in `src/hapi-schema/uv.lock`.
 2. Reinstall the requirements in the `hwa` container with `--upgrade-strategy eager` (see [Upgrading dependencies](#upgrading-dependencies)), so that SQLAlchemy is at the version a new image will install. Check the installed version with `git -C src/hapi-schema describe --tags` from the repo root; `pip show hapi-schema` can report an old version for the editable install.
-3. Read the new entries in `src/hapi-schema/changelog.md`.
-4. Generate the migration against a database at the previous head. Don't use `hwa_test`, because the tests recreate its tables without alembic. For example, with the test database running:
+3. Read the new entries in `src/hapi-schema/changelog.md`, and list the files that changed between the two tags, from the repo root:
+
+   ```shell
+   git -C src/hapi-schema diff --stat v<old> v<new>
+   ```
+
+   Also compare the SQLAlchemy version locked in `src/hapi-schema/uv.lock` with the one in the container (`python -c "import sqlalchemy; print(sqlalchemy.__version__)"`). If the lock lists more than one, use the entry whose `resolution-markers` match the image's Python (3.14). If the two are on different minor versions, hapi-schema hasn't been tested with the SQLAlchemy that HWA runs, so mention it in the PR.
+4. Decide whether HWA needs a migration. HWA's alembic (`alembic/env.py`) only knows the `*_vat` tables and `patch`, so only changes to `db_views_as_tables.py`, `db_patch.py`, `utils/base.py` or `utils/enums.py` can need one. The other `db_*.py` files define the tables that hapi-pipelines writes, which HWA doesn't create or fill. For example, 0.9.19 only loosened a check constraint on `poverty_rate`, so it needed no migration. If none of those four files changed, skip steps 5 and 6 and don't add an empty migration.
+5. Generate the migration against a database at the previous head. Don't use `hwa_test`, because the tests recreate its tables without alembic. For example, with the test database running:
 
    ```shell
    HAPI_DB_NAME=hwa_migrate ./initialize_db.sh
@@ -167,11 +185,17 @@ Instead of building locally, you can run the **Create image** workflow (`build.y
    ```
 
    Always pass `--autogenerate`; without it alembic creates an empty migration.
-5. Review the generated `upgrade()` and `downgrade()`. Autogenerate doesn't detect new enum values, so add them by hand with `op.execute("ALTER TYPE ... ADD VALUE ...")` (see `0d68c20a0946_migrate_schema_from_0_8_17_to_0_9_0.py`). A `downgrade()` that re-adds a `NOT NULL` column needs a `server_default`, or it fails on tables that have rows.
-6. On the same database, run `alembic -x sqlalchemy.url=... upgrade head` and then `alembic -x sqlalchemy.url=... check`. The check should report `No new upgrade operations detected.`
-7. Run the tests and the linter.
-8. Bump `HWA_VERSION` in `hdx_hwa/config/version.py`.
-9. After merging to `main`, tag that commit with `HWA_VERSION`: a lightweight tag without a `v` prefix (`git tag <version> && git push origin <version>`). `.github/workflows/build.yml` then builds and pushes `public.ecr.aws/unocha/hdx-hapi-write-app:<version>`.
+6. Review the generated `upgrade()` and `downgrade()`. Autogenerate doesn't detect new enum values or changes to check constraints, so write those by hand. Add enum values with `op.execute("ALTER TYPE ... ADD VALUE ...")` (see `0d68c20a0946_migrate_schema_from_0_8_17_to_0_9_0.py`). A `downgrade()` that re-adds a `NOT NULL` column needs a `server_default`, or it fails on tables that have rows.
+7. On the same database, run `alembic -x sqlalchemy.url=... upgrade head` and then `alembic -x sqlalchemy.url=... check`. If you skipped steps 5 and 6, create the database as in step 5 first. The check should report `No new upgrade operations detected.` If it reports operations although step 4 found nothing to migrate, they were already there before this upgrade, for example because a newer SQLAlchemy describes a column type differently. Look into them separately instead of adding them to this upgrade.
+8. Apply any open Dependabot PRs on the same branch (see [Dependabot PRs](#dependabot-prs)).
+9. Run the tests and the linter.
+10. Bump `HWA_VERSION` in `hdx_hwa/config/version.py`, and add an entry for that version at the top of `CHANGELOG.md`. Follow the format of the entries from 0.2.7 on: the hapi-schema version, the migration or "none", how to roll back, and the changes.
+11. After merging to `main`, tag that commit with `HWA_VERSION`: a lightweight tag without a `v` prefix (`git tag <version> && git push origin <version>`). `.github/workflows/build.yml` then builds and pushes `public.ecr.aws/unocha/hdx-hapi-write-app:<version>`. Create a GitHub release for the tag and use the `CHANGELOG.md` entry as its notes. When deploying the image, run `alembic upgrade head` as described in [Database migrations (alembic)](#database-migrations-alembic). Without a new migration it changes nothing.
+
+## Branches, commits and pull requests
+
+- Make each change on its own branch from `main`, for example `feature/HDX-<ticket>-<short-description>`, and open a pull request into `main`. Don't push to `main` directly.
+- Commits are made and authored by the developer, under their own git identity. AI assistants such as Claude or Copilot can help prepare a change, but they don't commit or push. Commit messages and pull request descriptions don't credit them: no `Co-Authored-By` trailer for an AI tool and no "Generated with" line.
 
 ## Continuous integration
 
